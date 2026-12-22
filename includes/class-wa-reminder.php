@@ -3,7 +3,7 @@
 /**
  * WhatsApp Payment Reminder.
  *
- * Sends WA reminder when order status becomes pending (Midtrans pending).
+ * Sends WA reminder while an order is awaiting payment (pending or on-hold).
  *
  * @package WEC
  */
@@ -16,6 +16,8 @@ if (! defined('ABSPATH')) {
 
 class WA_Reminder
 {
+    private const UNPAID_STATUSES = array('pending', 'on-hold');
+
     private $api;
 
     public function __construct()
@@ -36,12 +38,12 @@ class WA_Reminder
 
     private function register_hooks()
     {
-        // Process when the order transitions to pending. The sent meta
-        // prevents duplicate reminders if WooCommerce fires related hooks.
-        add_action('woocommerce_order_status_changed', array($this, 'send_reminder_on_change'), 20, 3);
+        // Midtrans moves an order from pending to on-hold as soon as the customer
+        // picks a payment method, so both statuses must lead to a reminder.
+        add_action('woocommerce_order_status_changed', array($this, 'schedule_reminder_on_change'), 20, 3);
 
         // A new order may be created before Midtrans saves its payment URL.
-        // Schedule a delayed check for the pending status and payment metadata.
+        // Schedule a delayed check for the unpaid status and payment metadata.
         add_action('woocommerce_new_order', array($this, 'schedule_pending_reminder'), 20, 1);
         add_action('woocommerce_checkout_order_processed', array($this, 'schedule_pending_reminder'), 20, 1);
         add_action('wec_send_pending_reminder', array($this, 'send_scheduled_reminder'), 10, 1);
@@ -50,16 +52,9 @@ class WA_Reminder
     /**
      * Send WA reminder for unpaid order.
      */
-    public function send_reminder($order_id, $order = null)
+    private function send_reminder($order)
     {
-        if (! $order) {
-            $order = wc_get_order($order_id);
-        }
-
-        if (! $order) {
-            $this->log('Order not found: ' . $order_id);
-            return;
-        }
+        $order_id = $order->get_id();
 
         // Only for Midtrans payment method
         $payment_method = $order->get_payment_method();
@@ -135,28 +130,98 @@ class WA_Reminder
     }
 
     /**
-     * Send the scheduled reminder only if the order is pending.
+     * Send the scheduled reminder if the order is still awaiting payment.
      */
     public function send_scheduled_reminder($order_id)
     {
-        $order = wc_get_order($order_id);
-        if (! $order || 'pending' !== $order->get_status()) {
+        // Another process is already handling this order.
+        if (! $this->acquire_lock($order_id)) {
+            $this->log('Reminder already in progress for order #' . $order_id);
             return;
         }
 
-        $this->send_reminder($order_id, $order);
+        try {
+            $order = wc_get_order($order_id);
+            if (! $order) {
+                $this->log('Order not found: ' . $order_id);
+                return;
+            }
+
+            // Bypass cached meta: another process may have just sent the reminder.
+            $order->read_meta_data(true);
+
+            if (! $order->has_status(self::UNPAID_STATUSES)) {
+                $this->note_skipped($order);
+                return;
+            }
+
+            $this->send_reminder($order);
+        } finally {
+            $this->release_lock($order_id);
+        }
     }
 
     /**
-     * Alternative hook for order status changed.
+     * Schedule a reminder when an order starts awaiting payment.
      */
-    public function send_reminder_on_change($order_id, $old_status, $new_status)
+    public function schedule_reminder_on_change($order_id, $old_status, $new_status)
     {
         $this->log("Status changed: {$old_status} -> {$new_status} for order #{$order_id}");
 
-        if ('pending' === $new_status) {
-            $this->send_reminder($order_id);
+        if (in_array($new_status, self::UNPAID_STATUSES, true)) {
+            $this->schedule_pending_reminder($order_id);
         }
+    }
+
+    /**
+     * Leave a trace on Midtrans orders that never received a reminder.
+     */
+    private function note_skipped($order)
+    {
+        if (
+            false === strpos(strtolower((string) $order->get_payment_method()), 'midtrans')
+            || $order->get_meta('_wec_wa_reminder_sent')
+        ) {
+            return;
+        }
+
+        $order->add_order_note(
+            sprintf(
+                /* translators: %s: order status name */
+                __('WA payment reminder skipped: order status is %s.', 'woo-express-checkout'),
+                wc_get_order_status_name($order->get_status())
+            )
+        );
+    }
+
+    /**
+     * Database lock, released automatically if the PHP process dies.
+     */
+    private function acquire_lock($order_id)
+    {
+        global $wpdb;
+
+        // Only '0' means the lock is held elsewhere; on a database error, still send.
+        return '0' !== (string) $wpdb->get_var(
+            $wpdb->prepare('SELECT GET_LOCK(%s, 0)', $this->lock_name($order_id))
+        );
+    }
+
+    private function release_lock($order_id)
+    {
+        global $wpdb;
+
+        $wpdb->query($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $this->lock_name($order_id)));
+    }
+
+    /**
+     * MySQL locks are server-wide, so the name must be unique per site.
+     */
+    private function lock_name($order_id)
+    {
+        global $wpdb;
+
+        return 'wec_wa_' . md5(DB_NAME . $wpdb->prefix . absint($order_id));
     }
 
     /**
