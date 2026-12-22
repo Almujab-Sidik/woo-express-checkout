@@ -474,7 +474,7 @@ class Settings
                             <td>
                                 <label>
                                     <input type="checkbox" name="wec_wa_reminder_enabled" value="yes" <?php checked('yes' === get_option('wec_wa_reminder_enabled', 'no')); ?> />
-                                    <?php esc_html_e('Send WhatsApp reminder when order is on-hold (Midtrans pending).', 'woo-express-checkout'); ?>
+                                    <?php esc_html_e('Send WhatsApp reminder while a Midtrans order is unpaid (pending or on-hold).', 'woo-express-checkout'); ?>
                                 </label>
                             </td>
                         </tr>
